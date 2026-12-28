@@ -1,0 +1,45 @@
+name: Publish YaJarvis plugin release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (e.g. v1.2.4)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: echo "name=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release archive
+        run: |
+          test -f release/jarvis-plugin.zip
+          unzip -l release/jarvis-plugin.zip
+          unzip -Z1 release/jarvis-plugin.zip | grep -qx 'plugin.json'
+          unzip -Z1 release/jarvis-plugin.zip | grep -qx 'main.lua'
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/jarvis-plugin.zip --clobber
+          else
+            gh release create "$TAG" release/jarvis-plugin.zip \
+              --title "Twitch Watch ${TAG#v}" \
+              --notes-file RELEASE_NOTES.md
+          fi

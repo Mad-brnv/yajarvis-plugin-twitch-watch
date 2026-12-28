@@ -1,0 +1,239 @@
+{
+  "id": "twitch-watch",
+  "name": "Twitch Watch",
+  "version": "1.2.4",
+  "description": "Проверяет Twitch-каналы, сообщает об эфирах голосом и через Telegram; Gemini с резервными ключами, автоматическим переходом на резервную модель и настройкой характера.",
+  "author": "Mad-brnv",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "min_core": "0.11.6",
+  "category": "media",
+  "icon": "puzzle",
+  "permissions": [
+    "network",
+    "storage",
+    "timers",
+    "say",
+    "plugins",
+    "events"
+  ],
+  "provides": [
+    "events"
+  ],
+  "network_allow": [
+    "id.twitch.tv",
+    "api.twitch.tv",
+    "generativelanguage.googleapis.com"
+  ],
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Включить мониторинг",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "client_id",
+      "label": "Twitch Client ID",
+      "type": "text",
+      "required": true,
+      "hint": "Client ID приложения из Twitch Developer Console."
+    },
+    {
+      "key": "client_secret",
+      "label": "Twitch Client Secret",
+      "type": "password",
+      "required": true,
+      "hint": "Секрет приложения Twitch. Хранится в настройках как пароль."
+    },
+    {
+      "key": "channels",
+      "label": "Список Twitch-каналов",
+      "type": "table",
+      "max_items": 100,
+      "add_label": "Добавить канал",
+      "item_label": "Канал",
+      "columns": [
+        {
+          "key": "login",
+          "label": "Логин Twitch"
+        }
+      ],
+      "fields": [
+        {
+          "key": "login",
+          "label": "Логин или ссылка на канал",
+          "type": "text",
+          "section": "Канал"
+        }
+      ]
+    },
+    {
+      "key": "notification_mode",
+      "label": "Формирование голосового сообщения",
+      "type": "select",
+      "options": [
+        "Обычная фраза",
+        "Gemini — с характером"
+      ],
+      "default": "Обычная фраза",
+      "hint": "В режиме Gemini текст уведомления генерируется нейросетью Google Gemini. Для него нужен хотя бы один Gemini API-ключ."
+    },
+    {
+      "key": "gemini_model",
+      "label": "Модель Gemini",
+      "type": "text",
+      "default": "gemini-3.8-flash",
+      "hint": "Имя модели Gemini Interactions API. По умолчанию gemini-3.8-flash; можно указать другую модель, доступную вашему проекту."
+    },
+    {
+      "key": "gemini_fallback_model",
+      "label": "Резервная модель Gemini",
+      "type": "select",
+      "options": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash"
+      ],
+      "default": "gemini-3.5-flash-lite",
+      "hint": "Если основная модель вернёт HTTP 503 (перегрузка), плагин автоматически попробует эту модель на том же API-ключе."
+    },
+    {
+      "key": "character_preset",
+      "label": "Характер Gemini",
+      "type": "select",
+      "options": [
+        "Дружелюбный",
+        "Энергичный",
+        "Ироничный",
+        "Спокойный",
+        "Коротко и по делу",
+        "Ведущий стримов",
+        "Свой характер"
+      ],
+      "default": "Дружелюбный",
+      "hint": "Встроенные стили Twitch Watch. Это не список профилей YaJarvis: сторонние плагины не получают каталог характеров профилей."
+    },
+    {
+      "key": "character_custom",
+      "label": "Свой характер для Gemini",
+      "type": "textarea",
+      "default": "",
+      "hint": "Используется при выборе «Свой характер». Можно вставить собственное описание стиля или текст характера из профиля YaJarvis."
+    },
+    {
+      "key": "gemini_api_key_1",
+      "label": "Gemini API-ключ 1 (основной)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_2",
+      "label": "Gemini API-ключ 2 (резервный 1)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_3",
+      "label": "Gemini API-ключ 3 (резервный 2)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_4",
+      "label": "Gemini API-ключ 4 (резервный 3)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_5",
+      "label": "Gemini API-ключ 5 (резервный 4)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_6",
+      "label": "Gemini API-ключ 6 (резервный 5)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_7",
+      "label": "Gemini API-ключ 7 (резервный 6)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_8",
+      "label": "Gemini API-ключ 8 (резервный 7)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_9",
+      "label": "Gemini API-ключ 9 (резервный 8)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "gemini_api_key_10",
+      "label": "Gemini API-ключ 10 (резервный 9)",
+      "type": "password",
+      "default": "",
+      "hint": "Ключ Google Gemini API из Google AI Studio. При ошибке плагин автоматически попробует следующий заполненный ключ."
+    },
+    {
+      "key": "interval_minutes",
+      "label": "Интервал проверки",
+      "type": "select",
+      "options": [
+        "15",
+        "20"
+      ],
+      "default": "20"
+    },
+    {
+      "key": "day_utc_offset_hours",
+      "label": "Смещение дневного сброса от UTC (часы)",
+      "type": "number",
+      "min": -12,
+      "max": 14,
+      "default": 0,
+      "hint": "Например, UTC+3: 3. Используется для определения нового дня и сброса лимита уведомлений."
+    },
+    {
+      "key": "notify_voice",
+      "label": "Сообщать голосом через ассистента YaJarvis",
+      "type": "bool",
+      "default": true,
+      "hint": "Использует текущий голос активного профиля YaJarvis через jarvis.say(). Выбор штатной Алисы из стороннего плагина публичным API не поддерживается."
+    },
+    {
+      "key": "notify_telegram",
+      "label": "Отправлять уведомления в Telegram",
+      "type": "bool",
+      "default": true,
+      "hint": "Использует установленный и настроенный плагин YaJarvis Telegram-бот."
+    }
+  ],
+  "actions": [
+    {
+      "id": "check-now",
+      "label": "Проверить и сообщить"
+    },
+    {
+      "id": "test-gemini",
+      "label": "Проверить Gemini"
+    }
+  ]
+}

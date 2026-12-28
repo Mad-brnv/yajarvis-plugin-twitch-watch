@@ -31,17 +31,17 @@ Topics `yajarvis-plugin` и `yajarvis-info` нужны, чтобы катало�
 
 ## 3. Релиз
 
-Релиз создаётся автоматически при пуше тега вида `v1.2.4`:
+Релиз создаётся автоматически при пуше тега вида `v1.3.0`:
 
 ```bash
-git tag v1.2.4
-git push origin v1.2.4
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 Workflow `.github/workflows/publish-release.yml`:
 
 1. Проверяет, что `release/jarvis-plugin.zip` существует и содержит `plugin.json` и `main.lua` в корне.
-2. Создаёт GitHub Release с заголовком `Twitch Watch 1.2.4` и описанием из `RELEASE_NOTES.md` (либо обновляет существующий релиз).
+2. Создаёт GitHub Release с заголовком `Twitch Watch 1.3.0` и описанием из `RELEASE_NOTES.md` (либо обновляет существующий релиз).
 3. Прикрепляет `release/jarvis-plugin.zip` как asset релиза.
 
 Если workflow не может создать релиз, проверь **Settings → Actions → General → Workflow permissions** и разреши Actions запись в репозиторий (`Read and write permissions`).

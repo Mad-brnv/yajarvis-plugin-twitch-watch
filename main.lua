@@ -1,7 +1,7 @@
 -- Twitch Watch for YaJarvis (Lua plugin API 1)
 -- Requires YaJarvis Core 0.11.6+ (dialog API and Plugin-to-Plugin API).
 
-local PLUGIN_VERSION = "1.2.4"
+local PLUGIN_VERSION = "1.3.0"
 local DEFAULT_INTERVAL_MIN = 20
 local BUSY_RETRY_MS = 5 * 60 * 1000
 local REQUEST_TIMEOUT_MS = 7000
@@ -13,6 +13,11 @@ local GEMINI_MAX_OUTPUT_TOKENS = 512
 local GEMINI_MAX_ATTEMPTS = 10
 local GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
 local GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+local GEMINI_KEYS_STORE = "gemini_api_keys"
+local GEMINI_KEYS_MIGRATED_FLAG = "gemini_keys_migrated"
+local DEFAULT_TZ_OFFSET_HOURS = 3
+local DEFAULT_WINDOW_START = "09:00"
+local DEFAULT_WINDOW_END = "22:00"
 
 local timer_id = nil
 local is_checking = false
@@ -23,6 +28,7 @@ local pending_notifications = {}
 local ai_retry_timers = {}
 local run_check
 local flush_pending
+local timer_tick
 
 local function trim(value)
   local s = tostring(value or "")
@@ -65,11 +71,108 @@ local function load_state()
   end
 end
 
+local function now_ms()
+  return tonumber(jarvis.now()) or 0
+end
+
+-- Timezone is stored as a manifest select option like "UTC+03:00 — Москва".
+-- Only fixed-offset zones are offered, so the offset can be parsed right from the label.
+local function get_tz_offset_hours()
+  local label = tostring(jarvis.settings.timezone or "")
+  local sign, hours, minutes = label:match("UTC([+-])(%d%d?):(%d%d)")
+  if sign and hours and minutes then
+    local total = (tonumber(hours) or 0) + (tonumber(minutes) or 0) / 60
+    if sign == "-" then total = -total end
+    if total < -12 then total = -12 end
+    if total > 14 then total = 14 end
+    return total
+  end
+  return DEFAULT_TZ_OFFSET_HOURS
+end
+
+local function get_day_shift_hours()
+  local shift = tonumber(jarvis.settings.day_utc_offset_hours) or 0
+  if shift < -12 then shift = -12 end
+  if shift > 14 then shift = 14 end
+  return shift
+end
+
+-- Seconds since local midnight (may be fractional for half-hour zones).
+local function local_seconds_of_day(now)
+  local seconds = (tonumber(now) or now_ms()) / 1000 + get_tz_offset_hours() * 3600
+  return seconds - math.floor(seconds / 86400) * 86400
+end
+
+local function parse_hhmm(value, fallback)
+  local text = trim(value)
+  local hh, mm = text:match("^(%d%d?):(%d%d)$")
+  if hh then
+    local hours = tonumber(hh) or 0
+    local minutes = tonumber(mm) or 0
+    if hours >= 0 and hours <= 23 and minutes >= 0 and minutes <= 59 then
+      return hours * 60 + minutes
+    end
+  end
+  local fb_h, fb_m = tostring(fallback or "00:00"):match("^(%d%d?):(%d%d)$")
+  return (tonumber(fb_h) or 0) * 60 + (tonumber(fb_m) or 0)
+end
+
+local function format_minutes_of_day(total_minutes)
+  local m = math.floor(tonumber(total_minutes) or 0) % 1440
+  if m < 0 then m = m + 1440 end
+  return string.format("%02d:%02d", math.floor(m / 60), m % 60)
+end
+
+local function is_window_enabled()
+  return jarvis.settings.notify_window_enabled == true
+end
+
+-- Notification window boundaries in local minutes of day (0..1439).
+local function window_bounds()
+  local start_min = parse_hhmm(jarvis.settings.notify_window_start, DEFAULT_WINDOW_START)
+  local end_min = parse_hhmm(jarvis.settings.notify_window_end, DEFAULT_WINDOW_END)
+  return start_min, end_min
+end
+
+local function is_within_notify_window(now)
+  if not is_window_enabled() then return true end
+  local start_min, end_min = window_bounds()
+  -- Equal boundaries mean "around the clock": there is nothing to limit.
+  if start_min == end_min then return true end
+  local minute = math.floor(local_seconds_of_day(now) / 60)
+  if start_min < end_min then
+    return minute >= start_min and minute < end_min
+  end
+  -- The window crosses midnight, for example 22:00–06:00.
+  return minute >= start_min or minute < end_min
+end
+
+-- Milliseconds until the next opening of the notification window (0 when already inside or disabled).
+local function ms_until_window_open(now)
+  if not is_window_enabled() then return 0 end
+  if is_within_notify_window(now) then return 0 end
+  local start_min, end_min = window_bounds()
+  if start_min == end_min then return 0 end
+  local seconds = local_seconds_of_day(now)
+  local start_seconds = start_min * 60
+  local delta = start_seconds - seconds
+  local day_seconds = 86400
+  delta = delta % day_seconds
+  if delta <= 0 then delta = delta + day_seconds end
+  return math.floor(delta * 1000) + 1000
+end
+
+local function telegram_anytime_allowed()
+  return jarvis.settings.notify_telegram ~= false
+    and jarvis.settings.notify_telegram_anytime == true
+end
+
 local function current_day_key()
-  local offset = tonumber(jarvis.settings.day_utc_offset_hours) or 0
-  if offset < -12 then offset = -12 end
-  if offset > 14 then offset = 14 end
-  local now_s = math.floor((tonumber(jarvis.now()) or 0) / 1000)
+  local now = now_ms()
+  -- Positive shift moves the reset later in the local day (0 -> 00:00, 5 -> 05:00);
+  -- negative shift moves it to the previous evening (-3 -> 21:00 the day before).
+  local offset = get_tz_offset_hours() - get_day_shift_hours()
+  local now_s = math.floor(now / 1000)
   return tostring(math.floor((now_s + offset * 3600) / 86400))
 end
 
@@ -97,38 +200,51 @@ local function schedule_after(delay_ms)
   cancel_timer()
   local ok, id = pcall(jarvis.timers.after, math.max(1000, math.floor(delay_ms or interval_ms())), function()
     timer_id = nil
-    local enabled = jarvis.settings.enabled ~= false
-    if not enabled then
-      status("Мониторинг выключен")
-      return
-    end
-    if is_dialog_active() then
-      status("Диалог активен — проверка через 5 минут")
-      schedule_after(BUSY_RETRY_MS)
-      return
-    end
-
-    local ok_check, run_ok, message, retry_soon = pcall(function()
-      local result, text, retry = run_check(false)
-      return result, text, retry
-    end)
-    if not ok_check or run_ok == false then
-      log("ошибка фоновой проверки: " .. tostring(message or run_ok))
-      status("Ошибка проверки Twitch — см. журнал")
-      schedule_after(retry_soon and BUSY_RETRY_MS or interval_ms())
-    elseif retry_soon then
-      status(message or "Проверка отложена на 5 минут")
-      schedule_after(BUSY_RETRY_MS)
-    else
-      if message then status(message) end
-      schedule_after(interval_ms())
-    end
+    timer_tick()
   end)
   if ok then
     timer_id = id
   else
     log("не удалось запустить таймер: " .. tostring(id))
     status("Ошибка запуска таймера")
+  end
+end
+
+-- Automatic tick: runs a scheduled check or waits for the notification window.
+timer_tick = function()
+  if jarvis.settings.enabled == false then
+    status("Мониторинг выключен")
+    return
+  end
+  if is_dialog_active() then
+    status("Диалог активен — проверка через 5 минут")
+    schedule_after(BUSY_RETRY_MS)
+    return
+  end
+
+  local now = now_ms()
+  if not is_within_notify_window(now) and not telegram_anytime_allowed() then
+    local wait_ms = ms_until_window_open(now)
+    local start_min = window_bounds()
+    status("Вне времени оповещений — следующая проверка в " .. format_minutes_of_day(start_min))
+    schedule_after(wait_ms)
+    return
+  end
+
+  local ok_check, run_ok, message, retry_soon = pcall(function()
+    local result, text, retry = run_check(false)
+    return result, text, retry
+  end)
+  if not ok_check or run_ok == false then
+    log("ошибка фоновой проверки: " .. tostring(message or run_ok))
+    status("Ошибка проверки Twitch — см. журнал")
+    schedule_after(retry_soon and BUSY_RETRY_MS or interval_ms())
+  elseif retry_soon then
+    status(message or "Проверка отложена на 5 минут")
+    schedule_after(BUSY_RETRY_MS)
+  else
+    if message then status(message) end
+    schedule_after(interval_ms())
   end
 end
 
@@ -302,17 +418,86 @@ local function get_personality_instruction()
   return instruction
 end
 
-local function get_gemini_keys()
-  local keys = {}
+-- Gemini API keys are stored hidden in the plugin storage and managed from the
+-- panel buttons (+ add key / remove last key / status). Legacy per-field keys
+-- from settings are migrated on first start so existing installations keep working.
+local function mask_gemini_key(key)
+  local text = trim(key)
+  if #text <= 4 then return "••••" end
+  return "••••••••" .. string.sub(text, -4)
+end
+
+local function load_gemini_keys()
+  local ok, stored = pcall(jarvis.store.get, GEMINI_KEYS_STORE)
+  if not ok or type(stored) ~= "table" then stored = {} end
+  local cleaned = {}
   local seen = {}
-  for i = 1, GEMINI_MAX_ATTEMPTS do
-    local key = trim(jarvis.settings["gemini_api_key_" .. tostring(i)])
-    if key ~= "" and not seen[key] then
+  for _, entry in ipairs(stored) do
+    local key = trim(type(entry) == "table" and entry.key or entry)
+    if key ~= "" and not seen[key] and #cleaned < GEMINI_MAX_ATTEMPTS then
       seen[key] = true
-      table.insert(keys, { index = i, key = key })
+      table.insert(cleaned, key)
     end
   end
+  if #cleaned == 0 then
+    local ok_flag, flag_value = pcall(jarvis.store.get, GEMINI_KEYS_MIGRATED_FLAG)
+    local flag = ok_flag and flag_value == true
+    if not flag then
+      for i = 1, GEMINI_MAX_ATTEMPTS do
+        local key = trim(jarvis.settings["gemini_api_key_" .. tostring(i)])
+        if key ~= "" and not seen[key] and #cleaned < GEMINI_MAX_ATTEMPTS then
+          seen[key] = true
+          table.insert(cleaned, key)
+        end
+      end
+      if #cleaned > 0 then
+        pcall(jarvis.store.set, GEMINI_KEYS_STORE, cleaned)
+        pcall(jarvis.store.set, GEMINI_KEYS_MIGRATED_FLAG, true)
+        log("старые Gemini-ключи из настроек перенесены в скрытое хранилище: " .. tostring(#cleaned))
+      end
+    end
+  end
+  return cleaned
+end
+
+local function save_gemini_keys(keys)
+  local cleaned = {}
+  local seen = {}
+  for _, key in ipairs(keys or {}) do
+    local text = trim(key)
+    if text ~= "" and not seen[text] and #cleaned < GEMINI_MAX_ATTEMPTS then
+      seen[text] = true
+      table.insert(cleaned, text)
+    end
+  end
+  pcall(jarvis.store.set, GEMINI_KEYS_STORE, cleaned)
+  pcall(jarvis.store.set, GEMINI_KEYS_MIGRATED_FLAG, true)
+  return cleaned
+end
+
+local function get_gemini_keys()
+  local keys = {}
+  for i, key in ipairs(load_gemini_keys()) do
+    table.insert(keys, { index = i, key = key })
+  end
   return keys
+end
+
+local function get_gemini_key_at(index)
+  local keys = load_gemini_keys()
+  return trim(keys[tonumber(index) or 0] or "")
+end
+
+local function gemini_keys_status_text()
+  local keys = load_gemini_keys()
+  if #keys == 0 then return "Gemini API-ключи не добавлены. Нажми «Добавить Gemini-ключ»." end
+  local parts = {}
+  for i, key in ipairs(keys) do
+    local role = i == 1 and "основной" or ("резервный " .. tostring(i - 1))
+    table.insert(parts, "№" .. tostring(i) .. ": " .. mask_gemini_key(key) .. " (" .. role .. ")")
+  end
+  return "Сохранено Gemini-ключей: " .. tostring(#keys) .. " из " .. tostring(GEMINI_MAX_ATTEMPTS)
+    .. ". Ключи скрыты. " .. table.concat(parts, "; ")
 end
 
 local function gemini_key_order(keys)
@@ -519,7 +704,7 @@ local function schedule_ai_attempt(item, delay_ms)
         return
       end
       local key_index = tonumber(item.ai_key_order[pos])
-      local key = trim(jarvis.settings["gemini_api_key_" .. tostring(key_index)])
+      local key = get_gemini_key_at(key_index)
       if key == "" then
         item.ai_key_pos = pos + 1
         save_state()
@@ -589,7 +774,7 @@ local function generate_ai_for_item(item)
   schedule_ai_attempt(item, 1)
 end
 
-local function make_notification(items, day)
+local function make_notification(items, day, force)
   local use_gemini = is_gemini_mode()
     and jarvis.settings.notify_voice ~= false
   return {
@@ -603,8 +788,11 @@ local function make_notification(items, day)
     ai_timer_scheduled = false,
     telegram_messages = chunks_for_telegram(items),
     voice_done = false,
+    voice_suppressed = false,
     telegram_index = 1,
     telegram_inflight = false,
+    -- Manual "Проверить и сообщить" ignores the notification window.
+    force = force == true,
   }
 end
 
@@ -705,12 +893,36 @@ local function start_telegram_delivery(item)
   end
 end
 
+-- Which channels are allowed to deliver right now. The notification window limits
+-- both channels; "уведомлять в Telegram в любое время" lets Telegram bypass it.
+-- A manual check (item.force) bypasses the window completely.
+local function channel_time_permissions(item)
+  if type(item) == "table" and item.force == true then return true, true end
+  local in_window = is_within_notify_window(now_ms())
+  local voice_ok = in_window
+  local telegram_ok = in_window or jarvis.settings.notify_telegram_anytime == true
+  return voice_ok, telegram_ok
+end
+
 flush_pending = function()
   if is_dialog_active() then return false, "Диалог активен" end
   for _, item in ipairs(pending_notifications) do
     if is_dialog_active() then return false, "Диалог активен" end
-    if jarvis.settings.notify_voice ~= false and item.voice_done ~= true then
-      if item.ai_status == "pending" then
+    local voice_ok, telegram_ok = channel_time_permissions(item)
+    local voice_enabled = jarvis.settings.notify_voice ~= false
+    local telegram_enabled = jarvis.settings.notify_telegram ~= false
+
+    if voice_enabled and item.voice_done ~= true then
+      if not voice_ok then
+        if telegram_ok then
+          -- Outside the notification window the voice part is skipped, while
+          -- Telegram (with "any time" enabled) delivers the news right now.
+          item.voice_done = true
+          item.voice_suppressed = true
+          save_state()
+          log("голосовое уведомление пропущено: вне времени оповещений; отправляю в Telegram")
+        end
+      elseif item.ai_status == "pending" then
         generate_ai_for_item(item)
       elseif item.ai_status == "ready" or item.ai_status == "fallback" or item.ai_status == nil then
         local speech = tostring(item.speech or "На Twitch обнаружен эфир.")
@@ -722,12 +934,12 @@ flush_pending = function()
           log("ошибка голосового уведомления: " .. tostring(say_error))
         end
       end
-    elseif jarvis.settings.notify_voice == false then
-      item.voice_done = true
     end
 
-    if jarvis.settings.notify_telegram ~= false then
-      start_telegram_delivery(item)
+    if telegram_enabled then
+      if telegram_ok then
+        start_telegram_delivery(item)
+      end
     else
       item.telegram_index = #(item.telegram_messages or {}) + 1
     end
@@ -835,7 +1047,7 @@ run_check = function(manual)
     end
 
     if #found > 0 then
-      table.insert(pending_notifications, make_notification(found, day))
+      table.insert(pending_notifications, make_notification(found, day, manual == true))
       save_state() -- Persist the daily marker before attempting notification delivery.
       if is_dialog_active() then
         return true, "Найдены эфиры; уведомления отложены до окончания диалога", true
@@ -880,6 +1092,7 @@ end
 return {
   init = function()
     load_state()
+    load_gemini_keys()
     dialog_active_state = false
     start_monitoring()
     log("запущен, версия " .. PLUGIN_VERSION)
@@ -900,6 +1113,7 @@ return {
 
   configure = function(_settings)
     load_state()
+    load_gemini_keys()
     start_monitoring()
   end,
 
@@ -907,11 +1121,73 @@ return {
     if type(req) ~= "table" then
       return { message = "Неизвестное действие" }
     end
+    local action_id = tostring(req.action or "")
+    local step = trim(req.step or "")
+    local value = trim(req.value or "")
 
-    if req.action == "test-gemini" then
+    if action_id == "gemini-key-add" then
+      if step == "" then
+        return { prompt = {
+          step = "key",
+          type = "password",
+          label = "Вставь Gemini API-ключ — он сохранится скрыто и не попадёт в открытые поля",
+        } }
+      end
+      if step ~= "key" then return { message = "Неизвестный шаг действия" } end
+      if value == "" then
+        return { message = "Ключ не добавлен: поле пустое. Нажми «Добавить Gemini-ключ» и вставь ключ ещё раз." }
+      end
+      local keys = load_gemini_keys()
+      for _, existing in ipairs(keys) do
+        if existing == value then
+          return { message = "Такой Gemini-ключ уже сохранён. Всего ключей: " .. tostring(#keys) .. "." }
+        end
+      end
+      if #keys >= GEMINI_MAX_ATTEMPTS then
+        return { message = "Достигнут лимит: " .. tostring(GEMINI_MAX_ATTEMPTS)
+          .. " ключей. Удали последний ключ кнопкой «Удалить последний Gemini-ключ», чтобы добавить новый." }
+      end
+      table.insert(keys, value)
+      save_gemini_keys(keys)
+      log("добавлен Gemini-ключ №" .. tostring(#keys) .. " (скрыт)")
+      return { message = "Gemini-ключ №" .. tostring(#keys) .. " добавлен и скрыт. Всего ключей: "
+        .. tostring(#keys) .. " из " .. tostring(GEMINI_MAX_ATTEMPTS)
+        .. ". Проверить работу можно кнопкой «Проверить Gemini»." }
+    end
+
+    if action_id == "gemini-key-remove" then
+      if step == "" then
+        local keys = load_gemini_keys()
+        if #keys == 0 then return { message = "Gemini-ключей нет — удалять нечего." } end
+        return { prompt = {
+          step = "confirm",
+          type = "select",
+          label = "Удалить последний Gemini-ключ №" .. tostring(#keys) .. " (" .. mask_gemini_key(keys[#keys]) .. ")?",
+          options = {
+            { value = "yes", label = "Да, удалить последний ключ" },
+            { value = "no", label = "Отмена" },
+          },
+        } }
+      end
+      if step ~= "confirm" then return { message = "Неизвестный шаг действия" } end
+      if value ~= "yes" then return { message = "Удаление Gemini-ключа отменено." } end
+      local keys = load_gemini_keys()
+      if #keys == 0 then return { message = "Gemini-ключей нет — удалять нечего." } end
+      local removed = table.remove(keys)
+      save_gemini_keys(keys)
+      log("удалён Gemini-ключ №" .. tostring(#keys + 1) .. " (" .. mask_gemini_key(removed) .. ")")
+      return { message = "Последний Gemini-ключ (" .. mask_gemini_key(removed) .. ") удалён. Осталось ключей: "
+        .. tostring(#keys) .. "." }
+    end
+
+    if action_id == "gemini-keys-status" then
+      return { message = gemini_keys_status_text() }
+    end
+
+    if action_id == "test-gemini" then
       local keys = get_gemini_keys()
       if #keys == 0 then
-        return { message = "Не найден Gemini API-ключ. Заполните поле Gemini API-ключ 1." }
+        return { message = "Gemini API-ключ не добавлен. Нажми кнопку «Добавить Gemini-ключ» и вставь ключ из Google AI Studio." }
       end
       local order = gemini_key_order(keys)
       local sample = {
@@ -951,7 +1227,7 @@ return {
       return { message = "Gemini не ответил (ключ №" .. tostring(key_entry.index) .. "): " .. primary_error }
     end
 
-    if req.action ~= "check-now" then
+    if action_id ~= "check-now" then
       return { message = "Неизвестное действие" }
     end
     if jarvis.settings.enabled == false then
